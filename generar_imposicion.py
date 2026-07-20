@@ -372,6 +372,13 @@ def calcular_geometria(src, margen_izq_mm, margen_der_mm, hueco_mm):
     mr = margen_der_mm * MM
     hueco = hueco_mm * MM
     area_w = (W - ml - mr - hueco) / 2.0
+    if area_w <= 0:
+        raise ValueError(
+            "Los parametros se contradicen: margen izquierdo (%.1fmm) + margen derecho (%.1fmm) "
+            "+ hueco central (%.1fmm) = %.1fmm, que es igual o mayor al ancho total de la hoja "
+            "(%.1fmm). Reduce el hueco central o los margenes para dejar espacio a los lados de "
+            "contenido." % (margen_izq_mm, margen_der_mm, hueco_mm,
+                             margen_izq_mm + margen_der_mm + hueco_mm, W / MM))
     col = columna_referencia(src)
     ancho_ref = (col["L"]["ancho"] + col["R"]["ancho"]) / 2.0
     return {
@@ -441,7 +448,12 @@ def generar_todo(fuente, salida, cuadernillos,
     margen_der_efectivo = margen_lateral_mm
     hueco_efectivo = hueco_central_mm - (cal_hueco_mm if cal_activa else 0.0)
 
-    geom, ancho_ref = calcular_geometria(src, margen_izq_efectivo, margen_der_efectivo, hueco_efectivo)
+    try:
+        geom, ancho_ref = calcular_geometria(src, margen_izq_efectivo, margen_der_efectivo, hueco_efectivo)
+    except ValueError as e:
+        p("ERROR:", str(e))
+        src.close()
+        return log, None
 
     # Si no se especifican margenes verticales, se usa el centrado natural
     # (margen superior = margen inferior) como valor por defecto.
@@ -678,13 +690,6 @@ def _run_gui():
     sec3b.pack(fill="x", padx=6, pady=(6, 8))
     fila_num(sec3b, "Margen superior (página con más contenido):", var_margen_superior)
     fila_num(sec3b, "Margen inferior (página con más contenido):", var_margen_inferior)
-    texto_origen_valor = ("medidos en el último PDF generado en la carpeta de salida"
-                           if os.path.exists(os.path.join(SALIDA_DEFAULT, "frentes.pdf"))
-                           else "calculados de forma teórica a partir del PDF de origen")
-    ttk.Label(sec3b,
-              text=("Estos valores se precargaron %s. Puedes modificarlos libremente; "
-                    "el botón de abajo los vuelve a calcular." % texto_origen_valor),
-              foreground="#555", wraplength=680, justify="left").pack(anchor="w", padx=8, pady=(0, 6))
 
     def recalcular_margen_vertical():
         sup, inf = medir_margenes_verticales_actuales(var_salida.get())
