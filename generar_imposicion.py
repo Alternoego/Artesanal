@@ -5,6 +5,7 @@
 VERSION = "v5-MARGENES-VERTICALES"
 import os
 import sys
+import math
 import fitz  # PyMuPDF
 
 # ---------------- CONFIGURACION BASE (valores de diseno originales) ----------------
@@ -372,6 +373,13 @@ def calcular_geometria(src, margen_izq_mm, margen_der_mm, hueco_mm):
     mr = margen_der_mm * MM
     hueco = hueco_mm * MM
     area_w = (W - ml - mr - hueco) / 2.0
+    if area_w <= 0:
+        raise ValueError(
+            "Los parametros se contradicen: margen izquierdo (%.1fmm) + margen derecho (%.1fmm) "
+            "+ hueco central (%.1fmm) = %.1fmm, que es igual o mayor al ancho total de la hoja "
+            "(%.1fmm). Reduce el hueco central o los margenes para dejar espacio a los lados de "
+            "contenido." % (margen_izq_mm, margen_der_mm, hueco_mm,
+                             margen_izq_mm + margen_der_mm + hueco_mm, W / MM))
     col = columna_referencia(src)
     ancho_ref = (col["L"]["ancho"] + col["R"]["ancho"]) / 2.0
     return {
@@ -441,7 +449,12 @@ def generar_todo(fuente, salida, cuadernillos,
     margen_der_efectivo = margen_lateral_mm
     hueco_efectivo = hueco_central_mm - (cal_hueco_mm if cal_activa else 0.0)
 
-    geom, ancho_ref = calcular_geometria(src, margen_izq_efectivo, margen_der_efectivo, hueco_efectivo)
+    try:
+        geom, ancho_ref = calcular_geometria(src, margen_izq_efectivo, margen_der_efectivo, hueco_efectivo)
+    except ValueError as e:
+        p("ERROR:", str(e))
+        src.close()
+        return log, None
 
     # Si no se especifican margenes verticales, se usa el centrado natural
     # (margen superior = margen inferior) como valor por defecto.
@@ -678,13 +691,6 @@ def _run_gui():
     sec3b.pack(fill="x", padx=6, pady=(6, 8))
     fila_num(sec3b, "Margen superior (página con más contenido):", var_margen_superior)
     fila_num(sec3b, "Margen inferior (página con más contenido):", var_margen_inferior)
-    texto_origen_valor = ("medidos en el último PDF generado en la carpeta de salida"
-                           if os.path.exists(os.path.join(SALIDA_DEFAULT, "frentes.pdf"))
-                           else "calculados de forma teórica a partir del PDF de origen")
-    ttk.Label(sec3b,
-              text=("Estos valores se precargaron %s. Puedes modificarlos libremente; "
-                    "el botón de abajo los vuelve a calcular." % texto_origen_valor),
-              foreground="#555", wraplength=680, justify="left").pack(anchor="w", padx=8, pady=(0, 6))
 
     def recalcular_margen_vertical():
         sup, inf = medir_margenes_verticales_actuales(var_salida.get())
@@ -722,6 +728,200 @@ def _run_gui():
     txt.configure(yscrollcommand=scroll.set)
     scroll.pack(side="right", fill="y")
 
+    # =====================================================================
+    # ANIMACION DEL LIBRO (se reproduce mientras/despues de generar los PDFs)
+    # =====================================================================
+    # Simulacion en 2D de una perspectiva "vista desde abajo, en abanico de
+    # 180 grados": las tapas se ven de perfil (solo sus cantos inferiores)
+    # cayendo cerradas desde arriba, giran sobre el lomo hasta abrirse, y
+    # luego 5 paginas aparecen en abanico (36 grados cada una) insertadas en
+    # el lomo, de izquierda a derecha. Al final el libro se cierra y aparece
+    # el mensaje de confirmacion superpuesto sobre el libro cerrado.
+    ANIM_W, ANIM_H = 480, 340
+    LOMO_X, LOMO_Y = ANIM_W // 2, int(ANIM_H * 0.72)  # punto de apoyo (el lomo)
+    RADIO_TAPA = 150      # "largo" visual de cada tapa/pagina desde el lomo
+    ACHATE = 0.34         # achatamiento vertical para simular la vista de perfil/abajo
+    COLOR_TAPA = "#3b2415"       # marron oscuro
+    COLOR_TAPA_BORDE = "#241509"
+    COLOR_PAGINA = "#f5f1e6"
+    COLOR_PAGINA_BORDE = "#c9c2ac"
+    COLOR_FONDO = "#dcdcdc"
+
+    def _punto_abanico(angulo_deg, radio):
+        """Punto sobre el 'abanico' de 180 grados, visto desde abajo: 0 grados
+        es el lado izquierdo, 180 el lado derecho, 90 el centro (de frente).
+        Se aplica achatamiento vertical (ACHATE) para simular la perspectiva
+        inclinada hacia el espectador."""
+        rad = math.radians(angulo_deg)
+        x = LOMO_X - math.cos(rad) * radio
+        y = LOMO_Y - math.sin(rad) * radio * ACHATE
+        return x, y
+
+    def _dibujar_tapa(cv, angulo_deg, color, borde):
+        """Dibuja una tapa/pagina como un triangulo delgado desde el lomo
+        hasta el borde del abanico, en el angulo indicado (0=izq, 180=der)."""
+        x1, y1 = _punto_abanico(angulo_deg - 3, RADIO_TAPA)
+        x2, y2 = _punto_abanico(angulo_deg + 3, RADIO_TAPA)
+        return cv.create_polygon(
+            LOMO_X, LOMO_Y, x1, y1, x2, y2,
+            fill=color, outline=borde, width=1, smooth=False)
+
+    def _ease_out(t):
+        return 1 - (1 - t) ** 3
+
+    def reproducir_animacion(al_terminar):
+        """Ventana emergente con la animacion; llama a al_terminar() cuando
+        el libro ha vuelto a estar cerrado, para mostrar el mensaje final."""
+        win = tk.Toplevel(root)
+        win.title("")
+        win.resizable(False, False)
+        win.transient(root)
+        win.grab_set()
+        try:
+            win.overrideredirect(False)
+        except Exception:
+            pass
+        cv = tk.Canvas(win, width=ANIM_W, height=ANIM_H, bg=COLOR_FONDO, highlightthickness=0)
+        cv.pack()
+        win.update_idletasks()
+        rw, rh = root.winfo_width(), root.winfo_height()
+        rx, ry = root.winfo_rootx(), root.winfo_rooty()
+        win.geometry("+%d+%d" % (rx + (rw - ANIM_W) // 2, ry + (rh - ANIM_H) // 2))
+
+        estado = {"cancelado": False}
+
+        def cerrar_si_existe():
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", lambda: estado.update(cancelado=True))
+
+        # ---- FASE 1: las tapas (cerradas, angulo 90 = de frente/verticales)
+        # caen desde arriba de la pantalla hasta el lomo, apoyandose primero
+        # sobre el canto (efecto de caida con perspectiva de abajo). ----
+        tapa_id = {"shape": None}
+
+        def fase1_caida(paso=0, pasos=18, duracion_ms=650):
+            if estado["cancelado"]:
+                cerrar_si_existe()
+                return
+            t = _ease_out(paso / pasos)
+            caida_y = -80 + t * 80  # desplazamiento vertical adicional al caer
+            cv.delete("tapa_cerrada")
+            x1, y1 = _punto_abanico(90 - 2, RADIO_TAPA)
+            x2, y2 = _punto_abanico(90 + 2, RADIO_TAPA)
+            cv.create_polygon(
+                LOMO_X, LOMO_Y + caida_y * (1 - t), x1, y1 + caida_y * (1 - t),
+                x2, y2 + caida_y * (1 - t),
+                fill=COLOR_TAPA, outline=COLOR_TAPA_BORDE, width=2,
+                tags="tapa_cerrada")
+            if paso < pasos:
+                win.after(int(duracion_ms / pasos), lambda: fase1_caida(paso + 1, pasos, duracion_ms))
+            else:
+                win.after(80, fase2_apertura)
+
+        # ---- FASE 2: las tapas se abren (giran desde 90 grados hasta 0 y
+        # 180 grados: tapa izquierda y tapa derecha) a velocidad natural. ----
+        def fase2_apertura(paso=0, pasos=22, duracion_ms=750):
+            if estado["cancelado"]:
+                cerrar_si_existe()
+                return
+            t = _ease_out(paso / pasos)
+            ang_izq = 90 - t * 90   # de 90 (cerrada) a 0 (abierta, plana a la izquierda)
+            ang_der = 90 + t * 90   # de 90 (cerrada) a 180 (abierta, plana a la derecha)
+            cv.delete("tapa_cerrada")
+            cv.delete("tmp_tapas")
+            i1 = _dibujar_tapa(cv, ang_izq, COLOR_TAPA, COLOR_TAPA_BORDE)
+            i2 = _dibujar_tapa(cv, ang_der, COLOR_TAPA, COLOR_TAPA_BORDE)
+            cv.itemconfig(i1, tags="tmp_tapas")
+            cv.itemconfig(i2, tags="tmp_tapas")
+            if paso < pasos:
+                win.after(int(duracion_ms / pasos), lambda: fase2_apertura(paso + 1, pasos, duracion_ms))
+            else:
+                win.after(150, lambda: fase3_paginas(0))
+
+        # ---- FASE 3: 5 paginas aparecen de izquierda a derecha, cada una en
+        # 1 segundo, insertadas en el lomo con 36 grados de separacion exacta
+        # entre si (5 x 36 = 180), con aparicion progresiva/sutil (fade). ----
+        N_PAGINAS = 5
+        SEP_GRADOS = 180.0 / N_PAGINAS  # 36 grados
+
+        def _angulo_pagina(idx):
+            # idx 0 = la mas a la izquierda (cerca de 0 grados), idx 4 = la
+            # mas a la derecha (cerca de 180 grados); centradas en su sector.
+            return SEP_GRADOS * idx + SEP_GRADOS / 2.0
+
+        def fase3_paginas(idx, sub_paso=0, sub_pasos=10, duracion_ms=1000):
+            if estado["cancelado"]:
+                cerrar_si_existe()
+                return
+            if idx >= N_PAGINAS:
+                win.after(200, fase4_cierre)
+                return
+            ang = _angulo_pagina(idx)
+            t = sub_paso / sub_pasos  # 0..1, controla la aparicion sutil (fade-in)
+            cv.delete("pagina_fade_%d" % idx)
+            # Aparicion "sutil": se dibuja mas clara al inicio y se oscurece
+            # progresivamente hasta su color final (simulando un fade-in).
+            def interp_color(c1, c2, frac):
+                c1 = cv.winfo_rgb(c1)
+                c2 = cv.winfo_rgb(c2)
+                r = int(c1[0] + (c2[0] - c1[0]) * frac) >> 8
+                g = int(c1[1] + (c2[1] - c1[1]) * frac) >> 8
+                b = int(c1[2] + (c2[2] - c1[2]) * frac) >> 8
+                return "#%02x%02x%02x" % (max(0, min(255, r)), max(0, min(255, g)), max(0, min(255, b)))
+            color_actual = interp_color(COLOR_FONDO, COLOR_PAGINA, t)
+            item = _dibujar_tapa(cv, ang, color_actual, COLOR_PAGINA_BORDE)
+            cv.itemconfig(item, tags="pagina_fade_%d" % idx)
+            if sub_paso < sub_pasos:
+                win.after(int(duracion_ms / sub_pasos),
+                          lambda: fase3_paginas(idx, sub_paso + 1, sub_pasos, duracion_ms))
+            else:
+                win.after(30, lambda: fase3_paginas(idx + 1))
+
+        # ---- FASE 4: el libro se cierra: todas las paginas se cierran a la
+        # vez de izquierda a derecha, y por ultimo se cierra la tapa frontal.
+        def fase4_cierre(paso=0, pasos=16, duracion_ms=550):
+            if estado["cancelado"]:
+                cerrar_si_existe()
+                return
+            t = _ease_out(paso / pasos)
+            cv.delete("cierre_paginas")
+            for idx in range(N_PAGINAS):
+                ang_abierto = _angulo_pagina(idx)
+                # todas migran hacia 90 grados (posicion cerrada) en conjunto
+                ang_actual = ang_abierto + (90 - ang_abierto) * t
+                item = _dibujar_tapa(cv, ang_actual, COLOR_PAGINA, COLOR_PAGINA_BORDE)
+                cv.itemconfig(item, tags="cierre_paginas")
+            if paso < pasos:
+                win.after(int(duracion_ms / pasos), lambda: fase4_cierre(paso + 1, pasos, duracion_ms))
+            else:
+                for i in range(N_PAGINAS):
+                    cv.delete("pagina_fade_%d" % i)
+                win.after(80, fase5_cierre_tapas)
+
+        def fase5_cierre_tapas(paso=0, pasos=16, duracion_ms=550):
+            if estado["cancelado"]:
+                cerrar_si_existe()
+                return
+            t = _ease_out(paso / pasos)
+            ang_izq = 0 + t * 90
+            ang_der = 180 - t * 90
+            cv.delete("cierre_tapas")
+            cv.delete("cierre_paginas")
+            i1 = _dibujar_tapa(cv, ang_izq, COLOR_TAPA, COLOR_TAPA_BORDE)
+            i2 = _dibujar_tapa(cv, ang_der, COLOR_TAPA, COLOR_TAPA_BORDE)
+            cv.itemconfig(i1, tags="cierre_tapas")
+            cv.itemconfig(i2, tags="cierre_tapas")
+            if paso < pasos:
+                win.after(int(duracion_ms / pasos), lambda: fase5_cierre_tapas(paso + 1, pasos, duracion_ms))
+            else:
+                win.after(150, lambda: al_terminar(win))
+
+        fase1_caida()
+
     def generar():
         try:
             cuadernillos = [int(x) for x in var_cuadernillos.get().split()]
@@ -749,7 +949,10 @@ def _run_gui():
         txt.delete("1.0", "end")
         txt.insert("end", "\n".join(log))
         if rutas:
-            messagebox.showinfo("Listo", "PDFs generados en:\n%s" % var_salida.get())
+            def mostrar_confirmacion(win_anim):
+                win_anim.destroy()
+                messagebox.showinfo("", "Bloques generados correctamente \u2713")
+            reproducir_animacion(mostrar_confirmacion)
 
     botones = ttk.Frame(frm)
     botones.pack(fill="x", **pad)
